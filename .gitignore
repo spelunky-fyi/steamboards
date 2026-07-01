@@ -134,3 +134,4 @@ dmypy.json
 /run
 Cargo.lock
 steamboards.env
+steam_token.txt

@@ -1,4 +1,3 @@
-gevent==21.8.0
-steam[client]==1.2.0
-steamctl==0.9.0
-python-dotenv==0.19.2
+gevent==26.5.0
+steam[client]==1.4.4
+python-dotenv==1.2.2

@@ -2,6 +2,7 @@ import logging
 import os
 import struct
 
+import steam.client as _steam_client
 from dotenv import load_dotenv
 from gevent.server import StreamServer
 from steam.client import SteamClient
@@ -13,13 +14,70 @@ load_dotenv("steamboards.env")
 logging.basicConfig(format="%(asctime)s | %(message)s", level=logging.INFO)
 LOG = logging.getLogger()
 
-USERNAME = os.environ["STEAM_USERNAME"]
-PASSWORD = os.environ["STEAM_PASSWORD"]
+# ValvePython/steam's password login no longer works against Steam's current
+# auth (returns InvalidPassword even with a correct password). Instead we log
+# in with a SteamClient-scoped new-auth refresh token, generated out-of-band by
+# scripts/get_steam_token.py. See the project memory "steam-auth-solution".
+USERNAME = os.environ.get("STEAM_USERNAME")
+REFRESH_TOKEN = os.environ.get("STEAM_REFRESH_TOKEN")
+# The token grab script writes "<username>\n<refresh_token>\n" to this file.
+TOKEN_FILE = os.environ.get("STEAM_TOKEN_FILE", "steam_token.txt")
+if not (USERNAME and REFRESH_TOKEN) and os.path.exists(TOKEN_FILE):
+    with open(TOKEN_FILE) as _fh:
+        USERNAME = _fh.readline().strip()
+        REFRESH_TOKEN = _fh.readline().strip()
+if not (USERNAME and REFRESH_TOKEN):
+    raise SystemExit(
+        "Missing Steam credentials: set STEAM_USERNAME + STEAM_REFRESH_TOKEN "
+        "(or provide %s). Generate a token with scripts/get_steam_token.py." % TOKEN_FILE
+    )
 
 APP_ID = 239350
 LEADERBOARD_FORMAT_STR = "{} DAILY"
 
+# Helpers pulled from the client module namespace so we mirror SteamClient.login
+# exactly (it references these unqualified).
+MsgProto = _steam_client.MsgProto
+EMsg = _steam_client.EMsg
+SteamID = _steam_client.SteamID
+EOSType = _steam_client.EOSType
+ip4_to_int = _steam_client.ip4_to_int
+sha1_hash = _steam_client.sha1_hash
+
 client = SteamClient()
+# Set True on clean shutdown so handle_disconnect() skips reconnecting.
+client._steamboards_shutdown = False
+
+
+def send_token_logon():
+    """Send a ClientLogon carrying the new-auth access token. This is a copy of
+    SteamClient.login() that injects ``access_token`` instead of a password.
+    Fire-and-forget: the result arrives via the ``logged_on`` / ``error``
+    events (same as the library's own relogin flow)."""
+    message = MsgProto(EMsg.ClientLogon)
+    message.header.steamid = SteamID(type="Individual", universe="Public")
+    message.body.protocol_version = 65580
+    message.body.client_package_version = 1561159470
+    message.body.client_os_type = EOSType.Windows10
+    message.body.client_language = "english"
+    message.body.should_remember_password = True
+    message.body.supports_rate_limit_response = True
+    message.body.chat_mode = client.chat_mode
+    message.body.obfuscated_private_ip.v4 = (
+        ip4_to_int(client.connection.local_address) ^ 0xF00DBAAD
+    )
+    message.body.account_name = USERNAME
+    message.body.access_token = REFRESH_TOKEN
+
+    sentry = client.get_sentry(USERNAME)
+    if sentry is None:
+        message.body.eresult_sentryfile = EResult.FileNotFound
+    else:
+        message.body.eresult_sentryfile = EResult.OK
+        message.body.sha_sentryfile = sha1_hash(sentry)
+
+    client.username = USERNAME
+    client.send(message)
 
 
 @client.on("error")
@@ -29,8 +87,9 @@ def handle_error(result):
 
 @client.on("channel_secured")
 def send_login():
-    if client.relogin_available:
-        client.relogin()
+    # Fired on the initial connection and on every reconnect. Re-issue the
+    # token logon each time (there is no login_key with token auth).
+    send_token_logon()
 
 
 @client.on("connected")
@@ -47,8 +106,9 @@ def handle_reconnect(delay):
 def handle_disconnect():
     LOG.info("Disconnected.")
 
-    if client.relogin_available:
+    if not client._steamboards_shutdown:
         LOG.info("Reconnecting...")
+        # Triggers a reconnect -> channel_secured -> send_login() re-login.
         client.reconnect(maxdelay=30)
 
 
@@ -163,14 +223,19 @@ if __name__ == "__main__":
     server.start()
 
     try:
-        result = client.login(username=USERNAME, password=PASSWORD)
+        LOG.info("Connecting to Steam...")
+        client.connect()  # channel_secured -> send_login() logs in with the token
 
-        if result != EResult.OK:
-            LOG.info("Failed to login: %s" % repr(result))
-            raise SystemExit
+        if client.wait_event("logged_on", timeout=30) is None:
+            LOG.info(
+                "Failed to log in within 30s. The refresh token may be expired "
+                "or invalid; regenerate it with scripts/get_steam_token.py."
+            )
+            raise SystemExit(1)
 
         client.run_forever()
     except KeyboardInterrupt:
+        client._steamboards_shutdown = True
         if client.connected:
             LOG.info("Logout")
             client.logout()
