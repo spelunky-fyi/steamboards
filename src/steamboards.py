@@ -1,11 +1,21 @@
+# Patch socket/ssl for gevent before anything else imports them, so the
+# websocket-client transport below cooperates with gevent.
+import steam.monkey
+
+steam.monkey.patch_minimal()
+
 import logging
 import os
 import struct
 
+import gevent
 import steam.client as _steam_client
+import websocket
 from dotenv import load_dotenv
 from gevent.server import StreamServer
+from steam import webapi
 from steam.client import SteamClient
+from steam.core.connection import Connection
 from steam.enums import EResult
 
 load_dotenv("steamboards.env")
@@ -44,7 +54,117 @@ EOSType = _steam_client.EOSType
 ip4_to_int = _steam_client.ip4_to_int
 sha1_hash = _steam_client.sha1_hash
 
+
+# As of Dec 2026 Steam's TCP CMs answer every ClientLogon (even anonymous) with
+# EResult.ServiceUnavailable, while WebSocket CMs accept it. ValvePython/steam
+# 1.4.4 only speaks TCP, so we swap in a WebSocket transport. Over WebSocket the
+# CM messages are identical, just one message per binary frame with no VT01
+# framing and no channel-encryption handshake (TLS covers that).
+class WebSocketConnection(Connection):
+    def __init__(self):
+        super().__init__()
+        self.ws = None
+
+    @property
+    def local_address(self):
+        return self.ws.sock.getsockname()[0]
+
+    def connect(self, server_addr):
+        host, port = server_addr
+        LOG.debug("Attempting WebSocket connection to %s:%s", host, port)
+        try:
+            self.ws = websocket.create_connection(
+                "wss://%s:%s/cmsocket/" % (host, port), timeout=10
+            )
+            self.ws.settimeout(None)
+        except Exception as exc:
+            LOG.info("WebSocket connect to %s:%s failed: %s", host, port, exc)
+            return False
+
+        self.server_addr = server_addr
+        self.recv_queue.queue.clear()
+        self._reader = gevent.spawn(self._reader_loop)
+        self._writer = gevent.spawn(self._writer_loop)
+        self.event_connected.set()
+        return True
+
+    def disconnect(self):
+        if not self.event_connected.is_set():
+            return
+        self.event_connected.clear()
+        self.server_addr = None
+        for greenlet in (self._reader, self._writer):
+            if greenlet and greenlet is not gevent.getcurrent():
+                greenlet.kill(block=False)
+        self._reader = self._writer = None
+        self.send_queue.queue.clear()
+        self.recv_queue.queue.clear()
+        self.recv_queue.put(StopIteration)
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+    def _writer_loop(self):
+        while True:
+            message = self.send_queue.get()
+            try:
+                self.ws.send_binary(message)
+            except Exception:
+                LOG.debug("WebSocket error (writer).")
+                self.disconnect()
+                return
+
+    def _reader_loop(self):
+        while True:
+            try:
+                opcode, data = self.ws.recv_data()
+            except Exception as exc:
+                LOG.debug("WebSocket recv error: %r", exc)
+                opcode, data = None, None
+            if opcode == websocket.ABNF.OPCODE_BINARY:
+                self.recv_queue.put(data)
+            elif opcode in (websocket.ABNF.OPCODE_TEXT, websocket.ABNF.OPCODE_CONT):
+                continue
+            else:  # close frame or error
+                LOG.debug("WebSocket closed (reader): opcode=%r data=%r", opcode, data)
+                self.disconnect()
+                return
+
+
+def bootstrap_websocket_cms(cell_id=0):
+    """Replace the CM list with WebSocket CMs from the Steam directory."""
+    try:
+        resp = webapi.get(
+            "ISteamDirectory",
+            "GetCMListForConnect",
+            1,
+            params={"cellid": cell_id, "cmtype": "websockets", "http_timeout": 5},
+        )
+        servers = resp["response"]["serverlist"]
+    except Exception as exc:
+        LOG.info("Failed to fetch WebSocket CM list: %s", exc)
+        return False
+    endpoints = []
+    for server in servers:
+        host, port = server["endpoint"].rsplit(":", 1)
+        endpoints.append((host, int(port)))
+    if not endpoints:
+        return False
+    client.cm_servers.clear()
+    client.cm_servers.cell_id = cell_id
+    client.cm_servers.merge_list(endpoints)
+    LOG.info("Loaded %d WebSocket CM servers", len(endpoints))
+    return True
+
+
 client = SteamClient()
+client.connection = WebSocketConnection()
+# The library bootstraps from the TCP-only GetCMList; use WebSocket CMs instead,
+# and ignore the TCP CM lists the server pushes after logon.
+client.cm_servers.bootstrap_from_webapi = bootstrap_websocket_cms
+client.cm_servers.bootstrap_from_dns = lambda: False
+client.remove_listener(EMsg.ClientCMList, client._handle_cm_list)
 # Set True on clean shutdown so handle_disconnect() skips reconnecting.
 client._steamboards_shutdown = False
 
@@ -95,6 +215,10 @@ def send_login():
 @client.on("connected")
 def handle_connected():
     LOG.info("Connected to %s", client.current_server_addr)
+    # WebSocket CMs skip the ChannelEncrypt handshake, so the channel is
+    # ready immediately; fire channel_secured to trigger send_login().
+    client.channel_secured = True
+    client.emit(client.EVENT_CHANNEL_SECURED)
 
 
 @client.on("reconnect")

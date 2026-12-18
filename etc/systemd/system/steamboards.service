@@ -6,6 +6,9 @@ Requires=docker.service
 [Service]
 TimeoutStartSec=0
 Restart=always
+# Back off between restarts: a crash loop of failed Steam logins can get the
+# refresh token revoked.
+RestartSec=300
 ExecStartPre=-/usr/bin/docker rm %n
 ExecStart=/usr/bin/docker run --rm --name %n --net=mossranking -p 127.0.0.1:16000:16000 steamboards:docker
 ExecStop=/usr/bin/docker rm %n
